@@ -1,0 +1,7 @@
+ultralytics
+opencv-python
+tensorflow==2.10.0
+keras
+numpy
+matplotlib
+tensorboard

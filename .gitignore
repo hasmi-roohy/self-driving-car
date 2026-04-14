@@ -1,0 +1,37 @@
+# Virtual environment
+fsd_env/
+venv/
+env/
+
+# Dataset (too large)
+data/
+
+# Model checkpoints (TF v1)
+model_training/train_steering_angle/save/
+model_training/train_steering_angle/logs/
+
+# Saved Keras models (large files)
+saved_models/
+
+# YOLO auto-downloaded weights
+*.pt
+
+# Video assets (too large)
+assets/*.mp4
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# All video files
+*.mp4
+*.avi
+*.mov
