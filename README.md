@@ -3,14 +3,14 @@
 An end-to-end autonomous driving pipeline that combines **deep learning steering prediction**, **real-time object detection**, and **lane segmentation** — all running on a single video feed.
 
 ---
-
 ## 📽️ Demo
 
-| Lane Segmentation + Object Detection | Steering Wheel Prediction |
-|---|---|
-| ![Demo](assets/demo1.gif) | ![Steering](assets/demo2.gif) |
+| Demo 1 — Detection & Segmentation | Demo 2 — Steering Prediction | Demo 3 — Full Pipeline |
+|---|---|---|
+| [▶ Watch Video](https://github.com/hasmi-roohy/self-driving-car/releases/download/v1.0.0/demo1.mp4) | [▶ Watch Video](https://github.com/hasmi-roohy/self-driving-car/releases/download/v1.0.0/demo2.mp4) | [▶ Watch Video](https://github.com/hasmi-roohy/self-driving-car/releases/download/v1.0.0/demo3.mp4) |
 
-> Full demo videos available in the `assets/` folder.
+> Full demo videos available in [Releases](https://github.com/hasmi-roohy/self-driving-car/releases/tag/v1.0.0)
+
 
 ---
 
