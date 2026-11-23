@@ -1,0 +1,18 @@
+{
+  "samples": 9082,
+  "mae_radians": 0.09742197627059394,
+  "mae_degrees": 5.581868072128689,
+  "rmse_radians": 0.19187087509612608,
+  "rmse_degrees": 10.993391354489798,
+  "mse_radians_squared": 0.03681443271015321,
+  "median_absolute_error_degrees": 3.4718119422656324,
+  "within_5_degrees_percent": 62.38713939660868,
+  "within_10_degrees_percent": 85.44373486016296,
+  "preprocessing_seconds": 14.588357200031169,
+  "prediction_seconds": 7.151013100054115,
+  "end_to_end_seconds": 21.761075799993705,
+  "model_only_fps": 1270.029836741772,
+  "model_only_latency_ms": 0.787383076420845,
+  "preprocess_and_model_fps": 417.3506899876075,
+  "preprocess_and_model_latency_ms": 2.396066483152797
+}

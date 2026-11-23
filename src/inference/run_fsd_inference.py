@@ -1,171 +1,210 @@
+"""Run detection, instance-segmentation visualisation, and steering inference."""
+
+from pathlib import Path
+import sys
+
 import cv2
 import numpy as np
-from keras import metrics, models
+import tensorflow as tf
+from tensorflow import keras
 from ultralytics import YOLO
 
-# ✅ Your paths
-BASE_PATH = r'C:\Users\honey\Desktop\fullyselfdriving'
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-video_path          = rf'{BASE_PATH}\assets\v3.mp4'
-steering_model_path = rf'{BASE_PATH}\saved_models\regression_model\best.h5'
-steering_image_path = rf'{BASE_PATH}\assets\steer-wheel.png'
+from utils.preprocessing import preprocess_steering_frame
+from src.control.decision import Detection, SafetyController
 
-# ✅ Auto downloads pretrained YOLOv8 weights
-print("Loading models...")
-segmentation_model = YOLO('yolov8n-seg.pt')
-detection_model    = YOLO('yolov8n.pt')
+VIDEO_PATH = PROJECT_ROOT / "assets" / "v3.mp4"
+STEERING_MODEL_PATH = PROJECT_ROOT / "saved_models" / "regression_model" / "best.h5"
+STEERING_IMAGE_PATH = PROJECT_ROOT / "assets" / "steer-wheel.png"
+SEGMENTATION_WEIGHTS = PROJECT_ROOT / "yolov8n-seg.pt"
+DETECTION_WEIGHTS = PROJECT_ROOT / "yolov8n.pt"
 
-# ✅ Load your trained steering model
-print("Loading steering model...")
-steering_model = models.load_model(
-    steering_model_path,
-    custom_objects={'mse': metrics.MeanSquaredError()}
-)
-print("✅ All models loaded!")
-
-# COCO classes that match your project
-classes_names = {
-    0:  'Person',
-    1:  'Bicycle',
-    2:  'Car',
-    3:  'Motorcycle',
-    5:  'Bus',
-    7:  'Truck',
-    9:  'Traffic Light',
-    11: 'Stop Sign',
+# COCO instance segmentation is not a lane/drivable-area model.
+CLASS_NAMES = {
+    0: "Person",
+    1: "Bicycle",
+    2: "Car",
+    3: "Motorcycle",
+    5: "Bus",
+    7: "Truck",
+    9: "Traffic Light",
+    11: "Stop Sign",
+}
+INSTANCE_MASK_COLOUR = (255, 128, 0)  # BGR orange
+STATE_COLOURS = {
+    "DRIVE": (0, 180, 0),
+    "CAUTION": (0, 215, 255),
+    "SLOW": (0, 140, 255),
+    "STOP": (0, 0, 255),
 }
 
-cap = cv2.VideoCapture(video_path)
-cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-if not cap.isOpened():
-    print(f"❌ Error: Could not open video at {video_path}")
-    exit()
-
-frame_width  = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-fps          = int(cap.get(cv2.CAP_PROP_FPS))
-print(f"✅ Video loaded: {frame_width}x{frame_height} @ {fps}fps")
+@keras.utils.register_keras_serializable(package="fsd")
+def bounded_steering_angle(raw_angle):
+    """Custom output activation retained when converting the legacy model."""
+    return 2.0 * tf.math.atan(raw_angle)
 
 
-def rotate_steering_wheel(steering_image_path, steering_angle):
-    steering_image = cv2.imread(steering_image_path, cv2.IMREAD_UNCHANGED)
+def require_files(*paths):
+    missing = [str(path) for path in paths if not path.is_file()]
+    if missing:
+        formatted = "\n  - ".join(missing)
+        raise FileNotFoundError(f"Required file(s) are missing:\n  - {formatted}")
 
-    if steering_image is None:
-        print(f"❌ Could not load steering image from {steering_image_path}")
-        return None
 
-    (h, w)        = steering_image.shape[:2]
-    center        = (w // 2, h // 2)
-    scaled_angle  = steering_angle * 180
-    print(f"Steering Angle: {steering_angle:.4f}, Scaled: {scaled_angle:.2f}")
-
-    rotation_matrix = cv2.getRotationMatrix2D(
-        center=center,
-        angle=scaled_angle * -1,
-        scale=1.0
+def rotate_steering_wheel(steering_image, steering_angle):
+    height, width = steering_image.shape[:2]
+    matrix = cv2.getRotationMatrix2D(
+        center=(width // 2, height // 2),
+        angle=float(steering_angle) * -180.0,
+        scale=1.0,
     )
-    rotated_image = cv2.warpAffine(
+    rotated = cv2.warpAffine(
         steering_image,
-        rotation_matrix,
-        (w, h),
+        matrix,
+        (width, height),
         flags=cv2.INTER_LINEAR,
-        borderValue=(0, 0, 0, 0)
+        borderValue=(0, 0, 0, 0),
+    )
+    if rotated.ndim == 3 and rotated.shape[2] == 4:
+        return cv2.cvtColor(rotated, cv2.COLOR_BGRA2BGR)
+    return rotated
+
+
+def overlay_relevant_instance_masks(frame, segmentation_result):
+    """Overlay all relevant object masks instead of an arbitrary first mask."""
+    blended = frame.copy()
+    masks = segmentation_result.masks
+    boxes = segmentation_result.boxes
+    if masks is None or boxes is None:
+        return blended
+
+    for mask_tensor, class_id in zip(masks.data, boxes.cls):
+        if int(class_id.cpu().item()) not in CLASS_NAMES:
+            continue
+        mask = (mask_tensor.cpu().numpy() * 255).astype(np.uint8)
+        mask = cv2.resize(mask, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_NEAREST)
+        overlay = np.zeros_like(frame)
+        overlay[mask > 0] = INSTANCE_MASK_COLOUR
+        blended = cv2.addWeighted(blended, 1.0, overlay, 0.25, 0)
+    return blended
+
+
+def draw_control_panel(frame, command):
+    """Draw the simulation-only control decision on the annotated frame."""
+    colour = STATE_COLOURS[command.state]
+    panel = frame.copy()
+    panel_width = min(frame.shape[1] - 20, 700)
+    cv2.rectangle(panel, (10, 10), (panel_width, 112), (20, 20, 20), -1)
+    cv2.addWeighted(panel, 0.80, frame, 0.20, 0, dst=frame)
+
+    steering_degrees = np.degrees(command.steering_angle_radians)
+    cv2.putText(frame, "SIMULATION / ADVISORY CONTROL ONLY", (20, 32),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (220, 220, 220), 1)
+    cv2.putText(frame, f"STATE: {command.state}", (20, 59),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.78, colour, 2)
+    cv2.putText(frame, f"Speed: {command.target_speed_percent}%  Brake: {command.brake_percent}%  Steering: {steering_degrees:+.1f} deg", (20, 83),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1)
+    cv2.putText(frame, command.reason, (20, 104),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (220, 220, 220), 1)
+
+
+def main():
+    require_files(VIDEO_PATH, STEERING_MODEL_PATH, STEERING_IMAGE_PATH)
+
+    print("Loading models...")
+    segmentation_model = YOLO(str(SEGMENTATION_WEIGHTS))
+    detection_model = YOLO(str(DETECTION_WEIGHTS))
+    steering_model = keras.models.load_model(
+        STEERING_MODEL_PATH,
+        custom_objects={"bounded_steering_angle": bounded_steering_angle},
+        compile=False,
     )
 
-    # Handle both BGRA and BGR images
-    if rotated_image.shape[2] == 4:
-        rotated_image = cv2.cvtColor(rotated_image, cv2.COLOR_BGRA2BGR)
+    steering_image = cv2.imread(str(STEERING_IMAGE_PATH), cv2.IMREAD_UNCHANGED)
+    if steering_image is None:
+        raise FileNotFoundError(f"Could not read steering image: {STEERING_IMAGE_PATH}")
 
-    return rotated_image
+    cap = cv2.VideoCapture(str(VIDEO_PATH))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video: {VIDEO_PATH}")
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+    frame_skip = 3
+    frame_count = 0
+    safety_controller = SafetyController()
+    print("Starting inference. Press 'q' to quit.")
+    try:
+        while True:
+            success, frame = cap.read()
+            if not success:
+                print("Video ended.")
+                break
+            if frame_count % frame_skip == 0:
+                segmentation_result = segmentation_model.predict(
+                    frame, imgsz=(320, 320), conf=0.50, verbose=False
+                )[0]
+                blended = overlay_relevant_instance_masks(frame, segmentation_result)
+
+                detection_result = detection_model.predict(
+                    frame, imgsz=(320, 320), conf=0.25, verbose=False
+                )[0]
+                detections = []
+                if detection_result.boxes is not None:
+                    for box, confidence, class_id in zip(
+                        detection_result.boxes.xyxy,
+                        detection_result.boxes.conf,
+                        detection_result.boxes.cls,
+                    ):
+                        class_id_value = int(class_id.cpu().item())
+                        class_name = CLASS_NAMES.get(class_id_value)
+                        if class_name is None:
+                            continue
+                        x1, y1, x2, y2 = (float(value) for value in box.cpu().tolist())
+                        confidence_value = float(confidence.cpu().item())
+                        detections.append(Detection(
+                            class_id=class_id_value,
+                            class_name=class_name,
+                            confidence=confidence_value,
+                            x1=x1,
+                            y1=y1,
+                            x2=x2,
+                            y2=y2,
+                        ))
+                        cv2.rectangle(blended, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
+                        cv2.putText(
+                            blended,
+                            f"{class_name}: {confidence_value:.2f}",
+                            (int(x1), max(20, int(y1) - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.6,
+                            (255, 0, 0),
+                            2,
+                        )
+
+                steering_input = np.expand_dims(preprocess_steering_frame(frame), axis=0)
+                steering_angle = float(steering_model.predict(steering_input, verbose=0)[0][0])
+                command = safety_controller.decide(
+                    detections=detections,
+                    frame_width=frame.shape[1],
+                    frame_height=frame.shape[0],
+                    steering_angle_radians=steering_angle,
+                )
+                draw_control_panel(blended, command)
+                cv2.imshow("STEERING", rotate_steering_wheel(steering_image, steering_angle))
+                cv2.imshow("VIDEO - PERCEPTION & CONTROL DEMO", blended)
+
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    print("Stopped by user.")
+                    break
+            frame_count += 1
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
 
 
-frame_count = 0
-frame_skip  = 3  # increase to 5 if slow on CPU
-
-print("Starting inference... Press 'q' to quit")
-
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        print("Video ended!")
-        break
-
-    if frame_count % frame_skip == 0:
-
-        # --- Lane Segmentation ---
-        seg_results = segmentation_model.predict(
-            frame,
-            imgsz=(320, 320),
-            conf=0.50,
-            verbose=False
-        )
-
-        if seg_results[0].masks:
-            mask         = seg_results[0].masks.data[0].cpu().numpy()
-            mask         = (mask * 255).astype('uint8')
-            mask_resized = cv2.resize(mask, (frame.shape[1], frame.shape[0]))
-            blue_overlay = np.zeros_like(frame)
-            blue_overlay[:, :, 2] = mask_resized
-            colored_frame = cv2.bitwise_and(
-                blue_overlay,
-                blue_overlay,
-                mask=mask_resized
-            )
-            blended = cv2.addWeighted(frame, 1.0, colored_frame, 0.3, 0)
-        else:
-            blended = frame
-
-        # --- Object Detection ---
-        det_results = detection_model.predict(
-            frame,
-            imgsz=(320, 320),
-            conf=0.25,
-            verbose=False
-        )
-        boxes = det_results[0].boxes
-        for box, conf, class_id in zip(boxes.xyxy, boxes.conf, boxes.cls):
-            class_name      = classes_names.get(int(class_id), None)
-            if class_name is None:
-                continue  # skip classes we don't care about
-            x1, y1, x2, y2 = map(int, box)
-            cv2.rectangle(blended, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            label = f"{class_name}: {conf:.2f}"
-            cv2.putText(
-                blended,
-                label,
-                (x1, y1 - 10),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 0, 0),
-                2
-            )
-
-        # --- Steering Angle Prediction ---
-        gray_frame    = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        resized_frame = cv2.resize(gray_frame, (200, 66))
-        input_data    = np.expand_dims(resized_frame, axis=(0, -1))
-
-        # Expand to 3 channels to match model input
-        input_data    = np.repeat(input_data, 3, axis=-1)
-
-        prediction     = steering_model.predict(input_data, verbose=0)
-        steering_angle = prediction[0][0]
-
-        # --- Display ---
-        rotated_wheel = rotate_steering_wheel(steering_image_path, steering_angle)
-
-        if rotated_wheel is not None:
-            cv2.imshow("STEERING", rotated_wheel)
-
-        cv2.imshow("VIDEO - SEGMENTATION & DETECTION", blended)
-
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            print("Stopped by user!")
-            break
-
-    frame_count += 1
-
-cap.release()
-cv2.destroyAllWindows()
-print("Done!")
+if __name__ == "__main__":
+    main()
